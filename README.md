@@ -30,10 +30,14 @@ Chat runs on a server-side **€-credit balance** per device:
   cost_cents = min(cap, base + ceil(max(0, reply_chars - 1000) / 500))
   ```
 
-  i.e. base **0.05€** per message (image message **0.20€**, file message
-  **0.10€**), plus **0.01€ per started 500 characters** of reply beyond
-  the first 1000 characters, capped at **0.25€** per message (**0.45€**
-  with an attachment). Reply length is the reply string length. If the
+  i.e. base **0.05€** per message (image message **0.20€**, file/PDF
+  message **0.10€**, video-frames message **0.50€**), plus **0.01€ per
+  started 500 characters** of reply beyond the first 1000 characters,
+  capped at **0.25€** per message (**0.45€** with an image/file
+  attachment, **0.75€** for video frames). **Honest charging only:**
+  credit is deducted only when the reply/analysis actually completes —
+  a genuine busy/provider failure deducts nothing and says so honestly.
+  Reply length is the reply string length. If the
   balance covers the base but not the full length surcharge, the
   deduction is clamped at the remaining balance (never negative) and the
   `done` event reports the amount actually deducted.
@@ -60,13 +64,22 @@ Chat runs on a server-side **€-credit balance** per device:
 - `{kind:"file", name:"...", text:"..."}` — file name + text are
   included in the prompt context (text truncated to 48,000 chars for
   the prompt) and answered through the normal provider chain.
-- Caps (server-side): image ≤ 4MB decoded, mime allowlist above; file
-  text ≤ 100,000 chars. Violations → HTTP 422 JSON with
+- `{kind:"video_frames", frames:[{mime, data_base64}, ...]}` — **real
+  frame-based video analysis**: the app extracts up to 5 frames from
+  the video and the worker analyses them as images via Gemini vision
+  (frames sent in order, with a note that they are video frames). The
+  0.50€ video fee is deducted **only on successful delivery** of the
+  analysis; on provider failure the honest busy error is sent and
+  nothing is charged. There is no fake "server busy" fee.
+- Caps (server-side): image ≤ 4MB decoded, mime allowlist above; video
+  ≤ 5 frames, each ≤ 4MB decoded, ≤ 10MB total; file text ≤ 100,000
+  chars. Violations → HTTP 422 JSON with
   `error:"attachment_too_large"` or `"unsupported_attachment"` and a
   Roman Urdu + English message.
-- Cost: image base 0.20€, file base 0.10€, plus the normal reply-length
-  surcharge, total capped at 0.45€. The pre-chat balance check requires
-  at least the attachment base cost (else the same 402 shape).
+- Cost: image base 0.20€, file base 0.10€, video-frames base 0.50€,
+  plus the normal reply-length surcharge, total capped at 0.45€
+  (0.75€ video). The pre-chat balance check requires at least the
+  attachment base cost (else the same 402 shape).
 - **Privacy: attachments are never stored or logged server-side.** They
   exist only in memory for the duration of the request and are sent
   only to the provider answering that message (image: Gemini only).
@@ -119,8 +132,9 @@ Optional variables (defaults): `GEMINI_MODEL=gemini-3.5-flash-lite`,
 `OPENROUTER_MODEL=meta-llama/llama-3.3-70b-instruct:free`,
 `PROVIDER_ORDER=gemini,groq,openrouter`,
 `FREE_GRANT_CENTS=1000`, `BASE_COST_CENTS=5`, `IMAGE_BASE_COST_CENTS=20`,
-`FILE_BASE_COST_CENTS=10`, `MAX_MESSAGE_COST_CENTS=25`,
-`MAX_ATTACHMENT_COST_CENTS=45`, `TOPUP_CENTS=50`,
+`FILE_BASE_COST_CENTS=10`, `VIDEO_BASE_COST_CENTS=50`,
+`MAX_MESSAGE_COST_CENTS=25`, `MAX_ATTACHMENT_COST_CENTS=45`,
+`MAX_VIDEO_COST_CENTS=75`, `TOPUP_CENTS=50`,
 `TOPUP_MAX_PER_HOUR=20`, `TOPUP_MIN_INTERVAL_SECONDS=20`,
 `DAILY_ABUSE_CAP=500`, `MAX_OUTPUT_TOKENS=2048`,
 `APP_URL` (OpenRouter attribution referer).

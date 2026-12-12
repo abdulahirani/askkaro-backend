@@ -23,9 +23,11 @@
 //
 // € credits are in-app credits only — not real money, no withdrawal or
 // exchange, no in-app purchase. Top-ups come only from rewarded ads.
-// Cost per completed message: base 0.05€ (image 0.20€, file 0.10€)
-// + 0.01€ per started 500 reply chars beyond the first 1000, capped at
-// 0.25€ (0.45€ with an attachment). Deducted only on a completed reply.
+// Cost per completed message: base 0.05€ (image 0.20€, file 0.10€,
+// video frames 0.50€) + 0.01€ per started 500 reply chars beyond the
+// first 1000, capped at 0.25€ (0.45€ attachment, 0.75€ video).
+// Honest charging only: deducted ONLY when the reply/analysis actually
+// completes — genuine busy/provider failure means no deduction.
 //
 // Provider chain: Gemini -> Groq -> OpenRouter. One key per provider, from
 // Gund's own accounts only (no multi-account key farming). Keys live only in
@@ -130,8 +132,10 @@ export function settingsFromEnv(env = {}) {
     baseCostCents: intEnv(env, "BASE_COST_CENTS", 5),
     imageBaseCostCents: intEnv(env, "IMAGE_BASE_COST_CENTS", 20),
     fileBaseCostCents: intEnv(env, "FILE_BASE_COST_CENTS", 10),
+    videoBaseCostCents: intEnv(env, "VIDEO_BASE_COST_CENTS", 50),
     maxMessageCostCents: intEnv(env, "MAX_MESSAGE_COST_CENTS", 25),
     maxAttachmentCostCents: intEnv(env, "MAX_ATTACHMENT_COST_CENTS", 45),
+    maxVideoCostCents: intEnv(env, "MAX_VIDEO_COST_CENTS", 75),
     topupCents: intEnv(env, "TOPUP_CENTS", 50),
     topupMaxPerHour: intEnv(env, "TOPUP_MAX_PER_HOUR", 20),
     topupMinIntervalSeconds: intEnv(env, "TOPUP_MIN_INTERVAL_SECONDS", 20, {
@@ -364,8 +368,23 @@ export function evaluateTopup(settings, topups, nowMs = Date.now()) {
 
 const IMAGE_MIMES = ["image/jpeg", "image/png", "image/webp"];
 const MAX_IMAGE_BYTES = 4 * 1024 * 1024;
+const MAX_VIDEO_FRAMES = 5;
+const MAX_VIDEO_TOTAL_BYTES = 10 * 1024 * 1024;
 const MAX_FILE_TEXT_CHARS = 100_000;
 const FILE_PROMPT_CHARS = 48_000;
+
+function decodedBase64Bytes(data) {
+  const padding = data.endsWith("==") ? 2 : data.endsWith("=") ? 1 : 0;
+  return Math.floor((data.length * 3) / 4) - padding;
+}
+
+function validBase64(data) {
+  return (
+    typeof data === "string" &&
+    data.trim().length > 0 &&
+    /^[A-Za-z0-9+/]+={0,2}$/.test(data.trim())
+  );
+}
 
 // Returns {attachment:null|{...}} or {error, message} for a 422.
 export function validateAttachment(raw) {
@@ -380,18 +399,38 @@ export function validateAttachment(raw) {
   const tooLarge = {
     error: "attachment_too_large",
     message:
-      "Attachment bohat bara hai — image 4MB se choti rakhen. " +
-      "(That attachment is too large — keep images under 4MB.)",
+      "Attachment bohat bara hai — choti image/file bhejen (image 4MB se " +
+      "choti, video ke zyada se zyada 5 frames). (That attachment is too " +
+      "large — send a smaller image/file; images under 4MB, at most 5 " +
+      "video frames.)",
   };
   if (typeof raw !== "object") return unsupported;
   if (raw.kind === "image") {
     if (!IMAGE_MIMES.includes(raw.mime)) return unsupported;
-    const data = typeof raw.data_base64 === "string" ? raw.data_base64.trim() : "";
-    if (!data || !/^[A-Za-z0-9+/]+={0,2}$/.test(data)) return unsupported;
-    const padding = data.endsWith("==") ? 2 : data.endsWith("=") ? 1 : 0;
-    const decodedBytes = Math.floor((data.length * 3) / 4) - padding;
-    if (decodedBytes > MAX_IMAGE_BYTES) return tooLarge;
+    if (!validBase64(raw.data_base64)) return unsupported;
+    const data = raw.data_base64.trim();
+    if (decodedBase64Bytes(data) > MAX_IMAGE_BYTES) return tooLarge;
     return { attachment: { kind: "image", mime: raw.mime, data_base64: data } };
+  }
+  if (raw.kind === "video_frames") {
+    // Real frame-based video analysis: the app extracts frames and the
+    // worker analyses them as images via Gemini vision. Charged only
+    // when the analysis reply actually completes.
+    if (!Array.isArray(raw.frames) || raw.frames.length === 0) return unsupported;
+    if (raw.frames.length > MAX_VIDEO_FRAMES) return tooLarge;
+    const frames = [];
+    let totalBytes = 0;
+    for (const frame of raw.frames) {
+      if (!IMAGE_MIMES.includes(frame?.mime)) return unsupported;
+      if (!validBase64(frame?.data_base64)) return unsupported;
+      const data = frame.data_base64.trim();
+      const bytes = decodedBase64Bytes(data);
+      if (bytes > MAX_IMAGE_BYTES) return tooLarge;
+      totalBytes += bytes;
+      frames.push({ mime: frame.mime, data_base64: data });
+    }
+    if (totalBytes > MAX_VIDEO_TOTAL_BYTES) return tooLarge;
+    return { attachment: { kind: "video_frames", frames } };
   }
   if (raw.kind === "file") {
     const text = typeof raw.text === "string" ? raw.text : "";
@@ -407,9 +446,9 @@ export function validateAttachment(raw) {
 
 export function attachmentBaseCostCents(settings, attachment) {
   if (!attachment) return settings.baseCostCents;
-  return attachment.kind === "image"
-    ? settings.imageBaseCostCents
-    : settings.fileBaseCostCents;
+  if (attachment.kind === "image") return settings.imageBaseCostCents;
+  if (attachment.kind === "video_frames") return settings.videoBaseCostCents;
+  return settings.fileBaseCostCents;
 }
 
 // ---------------------------------------------------------------------------
@@ -617,20 +656,34 @@ function buildProviders(settings, fetchImpl) {
           role: m.role === "assistant" ? "model" : "user",
           parts: [{ text: m.content }],
         }));
-        const isImage = attachment?.kind === "image";
-        if (isImage) {
-          // Image goes only to Gemini vision, as an inlineData part on
-          // the last user turn. It is never stored or logged.
+        const isVision =
+          attachment?.kind === "image" || attachment?.kind === "video_frames";
+        if (isVision) {
+          // Image / video frames go only to Gemini vision, as inlineData
+          // parts on the last user turn. Never stored or logged.
+          const frames =
+            attachment.kind === "image"
+              ? [{ mime: attachment.mime, data_base64: attachment.data_base64 }]
+              : attachment.frames;
           for (let i = contents.length - 1; i >= 0; i--) {
             if (contents[i].role === "user") {
-              contents[i].parts.push({
-                inlineData: { mimeType: attachment.mime, data: attachment.data_base64 },
-              });
+              if (attachment.kind === "video_frames") {
+                contents[i].parts.push({
+                  text:
+                    "The attached images are frames from a video, in " +
+                    "order. Analyse the video based on these frames.",
+                });
+              }
+              for (const frame of frames) {
+                contents[i].parts.push({
+                  inlineData: { mimeType: frame.mime, data: frame.data_base64 },
+                });
+              }
               break;
             }
           }
         }
-        const model = isImage ? settings.geminiVisionModel : settings.geminiModel;
+        const model = isVision ? settings.geminiVisionModel : settings.geminiModel;
         return streamSse(
           "gemini",
           `https://generativelanguage.googleapis.com/v1beta/models/${model}:streamGenerateContent?alt=sse`,
@@ -840,9 +893,12 @@ async function handleChat(request, env, settings, providers, nowMs = Date.now())
     return jsonResponse({ error: attachmentError, message: attachmentMessage }, 422);
   }
   const baseCostCents = attachmentBaseCostCents(settings, attachment);
-  const capCents = attachment
-    ? settings.maxAttachmentCostCents
-    : settings.maxMessageCostCents;
+  const capCents =
+    attachment?.kind === "video_frames"
+      ? settings.maxVideoCostCents
+      : attachment
+        ? settings.maxAttachmentCostCents
+        : settings.maxMessageCostCents;
 
   const kv = env.QUOTA_KV;
   const now = new Date(nowMs);
@@ -929,10 +985,11 @@ async function handleChat(request, env, settings, providers, nowMs = Date.now())
               : m,
           );
         }
-        // Images go only to Gemini vision — never to the text providers.
-        // If Gemini vision fails, the honest busy error is sent instead.
+        // Images / video frames go only to Gemini vision — never to the
+        // text providers. If Gemini vision fails, the honest busy error
+        // is sent and NO credit is deducted (honest charging only).
         const chatProviders =
-          attachment?.kind === "image"
+          attachment?.kind === "image" || attachment?.kind === "video_frames"
             ? providers.filter((p) => p.name === "gemini")
             : providers;
 
@@ -1127,6 +1184,10 @@ export async function handleRequest(request, env = {}, fetchImpl = fetch, nowMs 
       image_base_cost_cents: settings.imageBaseCostCents,
       file_base_cost: centsToEuros(settings.fileBaseCostCents),
       file_base_cost_cents: settings.fileBaseCostCents,
+      video_base_cost: centsToEuros(settings.videoBaseCostCents),
+      video_base_cost_cents: settings.videoBaseCostCents,
+      max_video_cost: centsToEuros(settings.maxVideoCostCents),
+      max_video_cost_cents: settings.maxVideoCostCents,
       max_message_cost: centsToEuros(settings.maxMessageCostCents),
       max_message_cost_cents: settings.maxMessageCostCents,
       max_attachment_cost: centsToEuros(settings.maxAttachmentCostCents),

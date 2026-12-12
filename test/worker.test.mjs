@@ -106,6 +106,8 @@ test("settings defaults: credit tunables", () => {
   assert.equal(s.baseCostCents, 5);
   assert.equal(s.imageBaseCostCents, 20);
   assert.equal(s.fileBaseCostCents, 10);
+  assert.equal(s.videoBaseCostCents, 50);
+  assert.equal(s.maxVideoCostCents, 75);
   assert.equal(s.maxMessageCostCents, 25);
   assert.equal(s.maxAttachmentCostCents, 45);
   assert.equal(s.topupCents, 50);
@@ -581,6 +583,101 @@ test("file attachment: name+text in prompt, normal chain, 0.10 base cost", async
   assert.equal(done.provider, "groq");
   assert.equal(done.cost_cents, 10);
   assert.equal(done.balance_cents, 990);
+});
+
+test("video_frames: validation", () => {
+  const frame = { mime: "image/jpeg", data_base64: "aGVsbG8=" };
+  assert.equal(validateAttachment({ kind: "video_frames", frames: [] }).error, "unsupported_attachment");
+  assert.equal(
+    validateAttachment({ kind: "video_frames", frames: Array(6).fill(frame) }).error,
+    "attachment_too_large",
+  );
+  assert.equal(
+    validateAttachment({ kind: "video_frames", frames: [{ mime: "image/gif", data_base64: "AAAA" }] }).error,
+    "unsupported_attachment",
+  );
+  const ok = validateAttachment({ kind: "video_frames", frames: [frame, frame] });
+  assert.equal(ok.attachment.kind, "video_frames");
+  assert.equal(ok.attachment.frames.length, 2);
+});
+
+test("video_frames: Gemini frame analysis, 0.50 base only on success", async () => {
+  const env = {
+    QUOTA_KV: fakeKv(),
+    GEMINI_API_KEY: "test-key-not-real",
+    GROQ_API_KEY: "test-key-not-real",
+  };
+  let seenBody = null;
+  const fetchImpl = async (url, init) => {
+    assert.match(String(url), /googleapis/);
+    seenBody = JSON.parse(init.body);
+    return sseResponse([geminiChunk("Video mein ek billi khel rahi hai.")]);
+  };
+  const frame = { mime: "image/jpeg", data_base64: "aGVsbG8=" };
+  const res = await handleRequest(
+    chatRequest("device-vid-1", "Is video mein kya hai?", {
+      kind: "video_frames",
+      frames: [frame, frame, frame],
+    }),
+    env,
+    fetchImpl,
+  );
+  const done = doneEvent(await res.text());
+  const parts = seenBody.contents.at(-1).parts;
+  assert.equal(parts.filter((p) => p.inlineData).length, 3);
+  assert.ok(parts.some((p) => p.text?.includes("frames from a video")));
+  assert.equal(done.cost_cents, 50);
+  assert.equal(done.cost, 0.5);
+  assert.equal(done.balance_cents, 950);
+});
+
+test("video_frames: Gemini failure -> busy error, NO deduction, frames not sent elsewhere", async () => {
+  const env = {
+    QUOTA_KV: fakeKv(),
+    GEMINI_API_KEY: "test-key-not-real",
+    GROQ_API_KEY: "test-key-not-real",
+    OPENROUTER_API_KEY: "test-key-not-real",
+  };
+  const calledUrls = [];
+  const fetchImpl = async (url) => {
+    calledUrls.push(String(url));
+    return sseResponse(["nope"], 503);
+  };
+  const frame = { mime: "image/jpeg", data_base64: "aGVsbG8=" };
+  const res = await handleRequest(
+    chatRequest("device-vid-2", "Is video mein kya hai?", {
+      kind: "video_frames",
+      frames: [frame],
+    }),
+    env,
+    fetchImpl,
+  );
+  const text = await res.text();
+  assert.ok(text.includes('"type":"error"'));
+  assert.equal(calledUrls.length, 1);
+  assert.match(calledUrls[0], /googleapis/);
+  const bal = await (
+    await handleRequest(new Request("https://x/api/balance?device_id=device-vid-2"), env)
+  ).json();
+  assert.equal(bal.balance_cents, 1000);
+});
+
+test("video_frames: balance below 0.50 -> 402 before provider call", async () => {
+  const kv = fakeKv();
+  await seedBalance(kv, "device-vid-3", 49);
+  const env = { QUOTA_KV: kv, GEMINI_API_KEY: "test-key-not-real" };
+  const res = await handleRequest(
+    chatRequest("device-vid-3", "Video?", {
+      kind: "video_frames",
+      frames: [{ mime: "image/jpeg", data_base64: "aGVsbG8=" }],
+    }),
+    env,
+    async () => {
+      throw new Error("must not be called");
+    },
+  );
+  assert.equal(res.status, 402);
+  assert.equal((await res.json()).error, "insufficient_credit");
 });
 
 test("invalid attachment -> 422 JSON error codes", async () => {
