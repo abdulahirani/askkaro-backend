@@ -1,46 +1,106 @@
 # AskKaro — backend (Cloudflare Worker)
 
 Free AI chatbot backend (Urdu + English + Roman Urdu) for the AskKaro
-Flutter app. Goal: **unlimited-feel chat** — users keep talking in one
-conversation as long as they want. Streaming replies (SSE), generous
-fair-use cap, long-chat auto-summarisation, and rotation across legit free
-providers:
+Flutter app. Streaming replies (SSE), image/file attachments, long-chat
+auto-summarisation, and rotation across legit free providers:
 
 **Gemini → Groq → OpenRouter**
 
 > Why Cloudflare? Hugging Face no longer gives free Docker Spaces to new
 > accounts, so the original FastAPI backend was ported to a Cloudflare
-> Worker (free tier: 100k requests/day). The API contract is unchanged.
+> Worker (free tier: 100k requests/day).
+
+## € credits (in-app only)
+
+Chat runs on a server-side **€-credit balance** per device:
+
+- **New device: 10.00€ free grant, once.** Stored in KV (binding
+  `QUOTA_KV`), keyed by the sha256 hash of `device_id`, persistent (no
+  TTL), tracked internally as integer cents. An existing record is never
+  re-granted, even at zero balance.
+- **These are in-app credits only — not real money.** They cannot be
+  withdrawn, exchanged, transferred or refunded, and there is **no
+  in-app purchase**. The only top-up is a rewarded ad: **+0.50€** per
+  top-up, max 20 top-ups/hour/device, at least 20 seconds between
+  top-ups (abuse caps).
+- **Exact cost formula** (deducted only when a reply completes — never
+  on provider failure/busy):
+
+  ```
+  cost_cents = min(cap, base + ceil(max(0, reply_chars - 1000) / 500))
+  ```
+
+  i.e. base **0.05€** per message (image message **0.20€**, file message
+  **0.10€**), plus **0.01€ per started 500 characters** of reply beyond
+  the first 1000 characters, capped at **0.25€** per message (**0.45€**
+  with an attachment). Reply length is the reply string length. If the
+  balance covers the base but not the full length surcharge, the
+  deduction is clamped at the remaining balance (never negative) and the
+  `done` event reports the amount actually deducted.
+- Balance below the base cost before chat → HTTP 402
+  `{error:"insufficient_credit", balance, balance_cents, message}`.
+- A high daily abuse backstop remains: **500 completed messages/day/
+  device** (`DAILY_ABUSE_CAP`, PKT day) → HTTP 429 `quota_exhausted`.
+  This replaces the old user-facing 150/day quota.
+
+## Attachments
+
+`POST /api/chat` accepts an optional `attachment` alongside
+`device_id`/`messages`:
+
+- `{kind:"image", mime:"image/jpeg"|"image/png"|"image/webp",
+  data_base64:"..."}` — image analysis via **Gemini vision** using the
+  same `GEMINI_API_KEY`, sent as an `inlineData` part plus the user
+  text, streamed back in the same SSE format. Model env
+  `GEMINI_VISION_MODEL`, default **`gemini-3.5-flash-lite`**: that model
+  accepts image input (multimodal), so no separate vision model is
+  needed; `gemini-2.5-flash` was shut down on 1 Dec 2026. If Gemini
+  vision fails, the honest SSE busy error is sent — the image is
+  **never** sent to Groq/OpenRouter (text models).
+- `{kind:"file", name:"...", text:"..."}` — file name + text are
+  included in the prompt context (text truncated to 48,000 chars for
+  the prompt) and answered through the normal provider chain.
+- Caps (server-side): image ≤ 4MB decoded, mime allowlist above; file
+  text ≤ 100,000 chars. Violations → HTTP 422 JSON with
+  `error:"attachment_too_large"` or `"unsupported_attachment"` and a
+  Roman Urdu + English message.
+- Cost: image base 0.20€, file base 0.10€, plus the normal reply-length
+  surcharge, total capped at 0.45€. The pre-chat balance check requires
+  at least the attachment base cost (else the same 402 shape).
+- **Privacy: attachments are never stored or logged server-side.** They
+  exist only in memory for the duration of the request and are sent
+  only to the provider answering that message (image: Gemini only).
 
 ## API contract (the app is built against exactly this)
 
 | Endpoint | Response |
 |---|---|
 | `GET /health` | `{status:"ok", ok:true, version, providers:{gemini,groq,openrouter}}` — booleans only, never key values; providers are not called |
-| `GET /api/quota?device_id=` | `{limit, used, remaining, rewards_used_today, rewards_max_per_day, reward_amount, reset_at}` (PKT day) |
-| `POST /api/chat` `{device_id, messages:[{role,content}]}` | SSE `data: {"type":"token","text":…}` … `data: {"type":"done","provider":…,"quota":{…}}`; quota exhausted → HTTP 429 `{error:"quota_exhausted",message,quota}`; all providers busy → SSE `{"type":"error","message":"Thori dair baad…"}` (never a fake reply) |
-| `POST /api/reward` `{device_id}` | `{granted:true, added:30, quota}` or `{granted:false, reason:"daily_reward_limit", quota}` |
-| `GET /api/config` | Non-secret tunables for app display |
+| `GET /api/balance?device_id=` | `{balance, balance_cents, currency:"EUR-credit", free_grant_given:true, topup_amount:0.5, topup_amount_cents:50, base_message_cost:0.05}` (new device is granted 10.00€) |
+| `POST /api/topup` `{device_id}` | `{granted:true, added:0.5, added_cents:50, balance, balance_cents, currency:"EUR-credit", quota}` or `{granted:false, reason:"topup_hourly_limit"\|"topup_too_soon", retry_after_seconds, balance, balance_cents}` (HTTP 200) |
+| `POST /api/reward` `{device_id}` | Backward-compatible alias of `/api/topup` (same shape, includes `quota` snapshot) |
+| `GET /api/quota?device_id=` | `{limit, used, remaining, reset_at, ...balance fields}` — limit is the daily abuse cap (PKT day) |
+| `POST /api/chat` `{device_id, messages:[{role,content}], attachment?}` | SSE `data: {"type":"token","text":…}` … `data: {"type":"done","provider":…,"balance":…,"balance_cents":…,"cost":…,"cost_cents":…,"quota":{…}}`; insufficient credit → HTTP 402 `{error:"insufficient_credit",balance,balance_cents,message}`; abuse cap → HTTP 429 `{error:"quota_exhausted",message,quota}`; all providers busy → SSE `{"type":"error","message":"Thori dair baad…"}` (never a fake reply, no deduction) |
+| `GET /api/config` | Non-secret tunables for app display (credit amounts/caps, abuse cap) |
 
 ## Behaviour
 
-- **Fair-use cap:** 150 free messages/device/PKT day by default
-  (`FREE_DAILY_LIMIT`), +30 per rewarded ad (`REWARD_MESSAGES`), max 3
-  rewards/day (`REWARD_MAX_PER_DAY`). All tunable via Worker variables,
-  no app update. Quota counts only when a reply actually starts
-  (first token); provider failures before that count nothing.
 - **Provider rotation:** on 429/5xx/timeout before the first token, the
-  next provider answers the same message seamlessly. Provider names are
-  never shown in the app. One key per provider, Gund's own accounts only —
-  no multi-account key farming.
+  next provider answers the same message seamlessly (text/file only;
+  images stay on Gemini). Provider names are never shown in the app.
+  One key per provider, Gund's own accounts only — no multi-account key
+  farming.
 - **Long chat:** history past 30 messages / 24k chars has older turns
-  summarised via the same chain (not counted against quota); summary +
-  recent turns are sent instead, so one task can continue very long.
-- **Quota storage:** Workers KV binding `QUOTA_KV`, one key per
-  device+PKT-date (device id stored only as a sha256 hash), 3-day TTL.
-  KV is eventually consistent, so counts are best-effort.
+  summarised via the same chain (not charged); summary + recent turns
+  are sent instead, so one task can continue very long.
+- **Storage:** Workers KV binding `QUOTA_KV`. Balance: one persistent
+  key per device (integer cents, recent top-up timestamps for the caps).
+  Daily abuse counter: one key per device+PKT-date, 3-day TTL. Device
+  ids stored only as sha256 hashes. KV is eventually consistent, so
+  counts are best-effort under parallel requests.
 - **Secrets** live only in Worker secrets. They are never in the APK,
-  never in git, and never sent in chat. Message content is never logged.
+  never in git, and never sent in chat. Message content and attachments
+  are never logged or stored.
 
 ## Secrets and variables
 
@@ -54,14 +114,19 @@ or `wrangler secret put <NAME>`):
 | `OPENROUTER_API_KEY` | openrouter.ai → *Keys* → *Create Key* (account on Rani's email ID) |
 
 Optional variables (defaults): `GEMINI_MODEL=gemini-3.5-flash-lite`,
+`GEMINI_VISION_MODEL=gemini-3.5-flash-lite`,
 `GROQ_MODEL=openai/gpt-oss-120b`,
 `OPENROUTER_MODEL=meta-llama/llama-3.3-70b-instruct:free`,
-`PROVIDER_ORDER=gemini,groq,openrouter`, `FREE_DAILY_LIMIT=150`,
-`REWARD_MESSAGES=30`, `REWARD_MAX_PER_DAY=3`, `MAX_OUTPUT_TOKENS=2048`,
+`PROVIDER_ORDER=gemini,groq,openrouter`,
+`FREE_GRANT_CENTS=1000`, `BASE_COST_CENTS=5`, `IMAGE_BASE_COST_CENTS=20`,
+`FILE_BASE_COST_CENTS=10`, `MAX_MESSAGE_COST_CENTS=25`,
+`MAX_ATTACHMENT_COST_CENTS=45`, `TOPUP_CENTS=50`,
+`TOPUP_MAX_PER_HOUR=20`, `TOPUP_MIN_INTERVAL_SECONDS=20`,
+`DAILY_ABUSE_CAP=500`, `MAX_OUTPUT_TOKENS=2048`,
 `APP_URL` (OpenRouter attribution referer).
 
-With no keys at all, health/quota/reward still answer and chat returns the
-honest busy error — never a fake reply.
+With no keys at all, health/balance/topup/quota still answer and chat
+returns the honest busy error — never a fake reply, and no deduction.
 
 ## Deploy
 
@@ -103,12 +168,13 @@ node --check src/index.js
 
 ## Notes / honest limits
 
-- Free provider tiers have their own daily limits; the chain + 150/day cap
-  keeps normal users from ever seeing a limit. If users grow, a paid
-  Gemini tier is cheap and the cap can be raised server-side.
+- Free provider tiers have their own daily limits; the chain + credit
+  costs keep normal users from ever seeing a limit. If users grow, a
+  paid Gemini tier is cheap and the tunables can be raised server-side.
 - OpenRouter `:free` models are tightly capped (~50 requests/day on an
   account with no credits) and the free catalogue rotates — if it 404s,
   pick another `:free` model at openrouter.ai/models and change
   `OPENROUTER_MODEL`.
-- KV eventual consistency: quota counts are best-effort under parallel
-  requests. Fine for a fair-use cap; not a billing meter.
+- KV eventual consistency: balance/counts are best-effort under parallel
+  requests. Fine for in-app credits; not a billing meter for real money
+  (and these credits are explicitly not real money).
