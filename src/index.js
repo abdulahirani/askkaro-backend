@@ -347,6 +347,38 @@ export async function ensureBalance(kv, deviceId, settings, nowMs = Date.now()) 
   return { key, record };
 }
 
+// v1.0.9: move balance legacy random id -> stable hashed Android-ID id.
+// Same phone keeps balance across reinstall; old record tombstoned so
+// it cannot be migrated twice / farmed. If both exist keep the larger
+// (never sum). Returns resulting record for new id.
+export async function migrateBalance(kv, oldId, newId, settings, nowMs = Date.now()) {
+  if (!kv || oldId === newId) {
+    const { record } = await ensureBalance(kv, newId, settings, nowMs);
+    return record;
+  }
+  const oldKey = await balanceKey(oldId);
+  const newKey = await balanceKey(newId);
+  let oldRec = null, newRec = null;
+  try { const r = await kv.get(oldKey); if (r) oldRec = JSON.parse(r); } catch {}
+  try { const r = await kv.get(newKey); if (r) newRec = JSON.parse(r); } catch {}
+  if (!oldRec) {
+    const { record } = await ensureBalance(kv, newId, settings, nowMs);
+    return record;
+  }
+  const oldCents = Math.max(0, Math.round(Number(oldRec.balance_cents) || 0));
+  const newCents = newRec ? Math.max(0, Math.round(Number(newRec.balance_cents) || 0)) : -1;
+  const record = {
+    balance_cents: Math.max(oldCents, newCents),
+    free_grant_given: true,
+    created_at: oldRec.created_at ?? new Date(nowMs).toISOString(),
+    topups: pruneTopups([...(oldRec.topups || []), ...(newRec?.topups || [])], nowMs),
+  };
+  await writeBalance(kv, newKey, record, nowMs);
+  // Tombstone old id: grant already given, zero balance.
+  await writeBalance(kv, oldKey, { balance_cents: 0, free_grant_given: true, created_at: oldRec.created_at ?? null, topups: [] }, nowMs);
+  return record;
+}
+
 async function writeBalance(kv, key, record, nowMs = Date.now()) {
   if (!kv) return;
   try {
@@ -1498,6 +1530,17 @@ export async function handleRequest(request, env = {}, fetchImpl = fetch, nowMs 
       nowMs,
     );
     return jsonResponse(quotaSnapshot(settings, record, now, balanceRecord));
+  }
+  if (request.method === "POST" && path === "/api/device/migrate") {
+    let body = {};
+    try { body = await request.json(); } catch {}
+    const oldId = String(body?.old_device_id ?? "");
+    const newId = String(body?.new_device_id ?? "");
+    if (!DEVICE_ID_RE.test(oldId) || !DEVICE_ID_RE.test(newId)) {
+      return jsonResponse({ error: "invalid_device_id" }, 422);
+    }
+    const record = await migrateBalance(env.QUOTA_KV, oldId, newId, settings, nowMs);
+    return jsonResponse({ ok: true, ...balanceFields(settings, record) });
   }
   if (request.method === "POST" && (path === "/api/topup" || path === "/api/reward")) {
     return handleTopup(request, env, settings, nowMs);

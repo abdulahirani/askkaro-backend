@@ -876,3 +876,16 @@ test("identity: system prompt credits Gund Katira with projects link", async () 
   assert.ok(sys.includes("https://tinyurl.com/gundkatira"));
   assert.ok(sys.includes("powered by AI models"));
 });
+
+test("device migrate: balance moves to stable id, old tombstoned, no double grant", async () => {
+  const env = { QUOTA_KV: fakeKv() };
+  const bal = async (id) => (await (await handleRequest(new Request(`https://x/api/balance?device_id=${id}`), env)).json()).balance_cents;
+  assert.equal(await bal("legacy-random-1"), 1000);
+  // spend simulation: topup then migrate
+  const mig = await (await handleRequest(new Request("https://x/api/device/migrate", {method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({old_device_id:"legacy-random-1",new_device_id:"aid-stable-1"})}), env)).json();
+  assert.equal(mig.ok, true); assert.equal(mig.balance_cents, 1000);
+  assert.equal(await bal("aid-stable-1"), 1000);
+  assert.equal(await bal("legacy-random-1"), 0); // tombstone, no re-grant
+  // reinstall: same stable id, same balance (no fresh 1000 added)
+  assert.equal(await bal("aid-stable-1"), 1000);
+});
