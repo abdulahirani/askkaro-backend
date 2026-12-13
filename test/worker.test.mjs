@@ -201,7 +201,7 @@ test("health reports configured providers, no key values", async () => {
   const body = await res.json();
   assert.equal(body.status, "ok");
   assert.equal(body.ok, true);
-  assert.equal(body.version, "1.0.2");
+  assert.equal(body.version, "1.0.3");
   assert.deepEqual(body.providers, { gemini: true, groq: false, openrouter: false });
   assert.ok(!JSON.stringify(body).includes("test-key-not-real"));
 });
@@ -724,4 +724,135 @@ test("CORS preflight", async () => {
   );
   assert.equal(res.status, 204);
   assert.equal(res.headers.get("access-control-allow-origin"), "*");
+});
+
+test("system_context is appended to the provider system prompt, capped", async () => {
+  const env = { QUOTA_KV: fakeKv(), GROQ_API_KEY: "test-key-not-real" };
+  let seenBody = null;
+  const fetchImpl = async (url, opts) => {
+    seenBody = JSON.parse(opts.body);
+    return sseResponse([openAiChunk("Hello Gund!"), "data: [DONE]"]);
+  };
+  const req = new Request("https://askkaro.example/api/chat", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      device_id: "device-ctx-1",
+      messages: [{ role: "user", content: "Hi" }],
+      system_context:
+        'The user would like to be called "Gund".\nAlways reply in English.',
+    }),
+  });
+  const res = await handleRequest(req, env, fetchImpl);
+  assert.equal(res.status, 200);
+  await res.text();
+  const sys = seenBody.messages[0];
+  assert.equal(sys.role, "system");
+  assert.ok(sys.content.includes('called "Gund"'));
+  assert.ok(sys.content.includes("Always reply in English."));
+  // Without system_context the prompt is the plain default.
+  seenBody = null;
+  const res2 = await handleRequest(chatRequest("device-ctx-2", "Hi"), env, fetchImpl);
+  await res2.text();
+  assert.ok(!seenBody.messages[0].content.includes("User preferences"));
+});
+
+test("referral: code, redeem pending, first paid chat pays BOTH +5.00", async () => {
+  const env = { QUOTA_KV: fakeKv(), GEMINI_API_KEY: "test-key-not-real" };
+  const fetchImpl = async () => sseResponse([geminiChunk("Hello!"), ""]);
+  const inviter = await (
+    await handleRequest(new Request("https://x/api/referral?device_id=inviter-1"), env)
+  ).json();
+  assert.match(inviter.code, /^AK-[A-Z2-9]{6}$/);
+  assert.equal(inviter.reward_cents, 500);
+  assert.equal(inviter.state, "none");
+  // Friend redeems -> pending, no money yet.
+  const redeem = await (
+    await handleRequest(
+      new Request("https://x/api/referral/redeem", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ device_id: "friend-1", code: inviter.code.toLowerCase() }),
+      }),
+      env,
+    )
+  ).json();
+  assert.equal(redeem.ok, true);
+  assert.equal(redeem.state, "pending");
+  // Friend's first paid chat: -0.05 cost +5.00 referral = 14.95.
+  const chat = await handleRequest(chatRequest("friend-1", "Hi"), env, fetchImpl);
+  const done = doneEvent(await chat.text());
+  assert.equal(done.referral_reward_cents, 500);
+  assert.equal(done.balance_cents, 1495);
+  // Inviter: 10.00 grant + 5.00 = 15.00, history rewarded.
+  const inviterAfter = await (
+    await handleRequest(new Request("https://x/api/referral?device_id=inviter-1"), env)
+  ).json();
+  assert.equal(inviterAfter.balance_cents, 1500);
+  assert.equal(inviterAfter.rewarded_count, 1);
+  assert.equal(inviterAfter.pending_count, 0);
+  assert.equal(inviterAfter.total_earned_cents, 500);
+  // Second chat pays nothing more.
+  const chat2 = await handleRequest(chatRequest("friend-1", "Again"), env, fetchImpl);
+  const done2 = doneEvent(await chat2.text());
+  assert.equal(done2.referral_reward_cents, undefined);
+  assert.equal(done2.balance_cents, 1490);
+});
+
+test("referral: self, invalid and double redeem are refused honestly", async () => {
+  const env = { QUOTA_KV: fakeKv() };
+  const mine = await (
+    await handleRequest(new Request("https://x/api/referral?device_id=self-1"), env)
+  ).json();
+  const post = (device, code) =>
+    handleRequest(
+      new Request("https://x/api/referral/redeem", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ device_id: device, code }),
+      }),
+      env,
+    ).then((r) => r.json());
+  assert.equal((await post("self-1", mine.code)).error, "self_referral");
+  assert.equal((await post("self-1", "AK-ZZZZZZ")).error, "invalid_code");
+  assert.equal((await post("self-1", "nonsense")).error, "invalid_code");
+  assert.equal((await post("friend-9", mine.code)).ok, true);
+  assert.equal((await post("friend-9", mine.code)).error, "already_redeemed");
+});
+
+test("referral: inviter daily cap keeps reward pending", async () => {
+  const env = {
+    QUOTA_KV: fakeKv(),
+    GEMINI_API_KEY: "test-key-not-real",
+    REFERRAL_DAILY_CAP: "1",
+  };
+  const fetchImpl = async () => sseResponse([geminiChunk("Hi"), ""]);
+  const inviter = await (
+    await handleRequest(new Request("https://x/api/referral?device_id=cap-inviter"), env)
+  ).json();
+  for (const friend of ["cap-friend-1", "cap-friend-2"]) {
+    await handleRequest(
+      new Request("https://x/api/referral/redeem", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ device_id: friend, code: inviter.code }),
+      }),
+      env,
+    );
+    const done = doneEvent(
+      await (await handleRequest(chatRequest(friend, "Hi"), env, fetchImpl)).text(),
+    );
+    if (friend === "cap-friend-1") assert.equal(done.referral_reward_cents, 500);
+    else assert.equal(done.referral_reward_cents, undefined); // cap: pending
+  }
+  const after = await (
+    await handleRequest(new Request("https://x/api/referral?device_id=cap-inviter"), env)
+  ).json();
+  assert.equal(after.rewarded_today, 1);
+  assert.equal(after.pending_count, 1);
+  // Config exposes referral + ads server config.
+  const cfg = await (await handleRequest(new Request("https://x/api/config"), env)).json();
+  assert.equal(cfg.referral_reward_cents, 500);
+  assert.equal(cfg.ads.enabled, true);
+  assert.equal(cfg.ads.interstitial_every_messages, 8);
 });

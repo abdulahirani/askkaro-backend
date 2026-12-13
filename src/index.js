@@ -44,7 +44,7 @@
 // requests might get a message or two extra — acceptable here; the
 // per-isolate rate limiter still applies).
 
-const VERSION = "1.0.2";
+const VERSION = "1.0.3";
 const CURRENCY = "EUR-credit";
 const INSUFFICIENT_MESSAGE =
   "Credit khatam ho gaya hai — ad dekh kar 0.50€ top-up karen, phir baat " +
@@ -137,6 +137,19 @@ export function settingsFromEnv(env = {}) {
     maxAttachmentCostCents: intEnv(env, "MAX_ATTACHMENT_COST_CENTS", 45),
     maxVideoCostCents: intEnv(env, "MAX_VIDEO_COST_CENTS", 75),
     topupCents: intEnv(env, "TOPUP_CENTS", 50),
+    // Refer & Earn: both sides get this after the friend's first
+    // successful paid chat message. Virtual in-app credit only.
+    referralRewardCents: intEnv(env, "REFERRAL_REWARD_CENTS", 500),
+    referralDailyCap: intEnv(env, "REFERRAL_DAILY_CAP", 10),
+    // Server-based ads config (app also reads apps.json; this is the
+    // worker-side source so behaviour can change without an app update).
+    adsEnabled: str("ADS_ENABLED", "true") !== "false",
+    adsBanner: str("ADS_BANNER", "true") !== "false",
+    adsMrec: str("ADS_MREC", "true") !== "false",
+    adsInterstitial: str("ADS_INTERSTITIAL", "true") !== "false",
+    adsRewarded: str("ADS_REWARDED", "true") !== "false",
+    adsInterstitialEveryMessages: intEnv(env, "ADS_INTERSTITIAL_EVERY_MESSAGES", 8),
+    adsInterstitialMinSeconds: intEnv(env, "ADS_INTERSTITIAL_MIN_SECONDS", 60),
     topupMaxPerHour: intEnv(env, "TOPUP_MAX_PER_HOUR", 20),
     topupMinIntervalSeconds: intEnv(env, "TOPUP_MIN_INTERVAL_SECONDS", 20, {
       allowZero: true,
@@ -801,6 +814,218 @@ function sseEvent(payload) {
   return `data: ${JSON.stringify(payload)}\n\n`;
 }
 
+// ---------------------------------------------------------------------------
+// Refer & Earn (virtual in-app credit only — not real money).
+// Each device has a referral code. A friend redeems it once; after the
+// friend's first successful PAID chat message, BOTH get the reward.
+// No self-referral, redeem once per device, inviter capped per PKT day.
+// KV: refcode:<CODE> -> {owner: deviceHash}
+//     ref:<deviceHash> -> {code, redeemed_from, state, referrals:[...],
+//                          total_earned_cents, rewarded_dates:{date:count}}
+// ---------------------------------------------------------------------------
+
+const REFERRAL_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
+
+export function referralCodeFromHash(hash, salt = 0) {
+  let out = "";
+  for (let i = 0; i < 6; i++) {
+    const byte = parseInt(hash.slice((i * 2 + salt * 7) % 60, (i * 2 + salt * 7) % 60 + 2), 16);
+    out += REFERRAL_ALPHABET[byte % REFERRAL_ALPHABET.length];
+  }
+  return `AK-${out}`;
+}
+
+export function normaliseReferralCode(raw) {
+  const c = String(raw ?? "").trim().toUpperCase().replace(/\s+/g, "");
+  return /^AK-[A-Z2-9]{6}$/.test(c) ? c : null;
+}
+
+async function readReferral(kv, hash) {
+  const empty = {
+    code: null,
+    redeemed_from: null,
+    state: "none", // none | pending | rewarded (own redemption)
+    referrals: [], // [{friend, state, ts, rewarded_at}]
+    total_earned_cents: 0,
+    rewarded_dates: {},
+  };
+  if (!kv) return empty;
+  try {
+    const raw = await kv.get(`ref:${hash}`);
+    if (!raw) return empty;
+    const parsed = JSON.parse(raw);
+    return { ...empty, ...parsed, referrals: Array.isArray(parsed.referrals) ? parsed.referrals : [] };
+  } catch {
+    return empty;
+  }
+}
+
+async function writeReferral(kv, hash, record) {
+  if (!kv) return;
+  try {
+    await kv.put(`ref:${hash}`, JSON.stringify(record));
+  } catch {}
+}
+
+// Get (creating if needed) this device's referral code + record.
+async function ensureReferral(kv, deviceId) {
+  const hash = await hashDeviceId(deviceId);
+  const record = await readReferral(kv, hash);
+  if (!record.code) {
+    for (let salt = 0; salt < 20 && !record.code; salt++) {
+      const code = referralCodeFromHash(hash, salt);
+      let owner = null;
+      try {
+        const raw = kv ? await kv.get(`refcode:${code}`) : null;
+        owner = raw ? JSON.parse(raw).owner : null;
+      } catch {}
+      if (!owner || owner === hash) {
+        record.code = code;
+        if (kv) {
+          try { await kv.put(`refcode:${code}`, JSON.stringify({ owner: hash })); } catch {}
+        }
+      }
+    }
+    await writeReferral(kv, hash, record);
+  }
+  return { hash, record };
+}
+
+function referralFields(settings, record, now = new Date()) {
+  const today = pktDateString(now);
+  const referrals = record.referrals ?? [];
+  return {
+    code: record.code,
+    reward: centsToEuros(settings.referralRewardCents),
+    reward_cents: settings.referralRewardCents,
+    daily_cap: settings.referralDailyCap,
+    state: record.state, // own redemption: none|pending|rewarded
+    redeemed_from: record.redeemed_from,
+    referrals_count: referrals.length,
+    pending_count: referrals.filter((r) => r.state === "pending").length,
+    rewarded_count: referrals.filter((r) => r.state === "rewarded").length,
+    rewarded_today: record.rewarded_dates?.[today] ?? 0,
+    total_earned: centsToEuros(record.total_earned_cents ?? 0),
+    total_earned_cents: record.total_earned_cents ?? 0,
+    history: referrals.slice(-20).reverse().map((r) => ({
+      state: r.state,
+      ts: r.ts,
+      rewarded_at: r.rewarded_at ?? null,
+    })),
+  };
+}
+
+async function handleReferralGet(request, env, settings, nowMs) {
+  const url = new URL(request.url);
+  const deviceId = url.searchParams.get("device_id") || "";
+  if (!DEVICE_ID_RE.test(deviceId)) {
+    return jsonResponse({ error: "invalid_device_id", message: "Something went wrong — please try again." }, 422);
+  }
+  const { record } = await ensureReferral(env.QUOTA_KV, deviceId);
+  const { record: balanceRecord } = await ensureBalance(env.QUOTA_KV, deviceId, settings, nowMs);
+  return jsonResponse({
+    ...referralFields(settings, record, new Date(nowMs)),
+    ...balanceFields(settings, balanceRecord),
+  });
+}
+
+async function handleReferralRedeem(request, env, settings, nowMs) {
+  let body;
+  try { body = await request.json(); } catch { body = null; }
+  const deviceId = String(body?.device_id ?? "");
+  if (!DEVICE_ID_RE.test(deviceId)) {
+    return jsonResponse({ error: "invalid_device_id", message: "Something went wrong — please try again." }, 422);
+  }
+  const code = normaliseReferralCode(body?.code);
+  if (!code) {
+    return jsonResponse({ ok: false, error: "invalid_code", message: "That code does not look right. Codes look like AK-XXXXXX." });
+  }
+  const kv = env.QUOTA_KV;
+  const { hash, record } = await ensureReferral(kv, deviceId);
+  if (record.state !== "none") {
+    return jsonResponse({
+      ok: false,
+      error: "already_redeemed",
+      message: record.state === "rewarded"
+        ? "You have already earned a referral reward on this device."
+        : "A referral code is already active on this device — send your first chat message to earn the reward.",
+      ...referralFields(settings, record, new Date(nowMs)),
+    });
+  }
+  let owner = null;
+  try {
+    const raw = kv ? await kv.get(`refcode:${code}`) : null;
+    owner = raw ? JSON.parse(raw).owner : null;
+  } catch {}
+  if (!owner) {
+    return jsonResponse({ ok: false, error: "invalid_code", message: "That code was not found. Please check it and try again." });
+  }
+  if (owner === hash) {
+    return jsonResponse({ ok: false, error: "self_referral", message: "You cannot use your own referral code." });
+  }
+  record.redeemed_from = code;
+  record.state = "pending";
+  await writeReferral(kv, hash, record);
+  const inviter = await readReferral(kv, owner);
+  if (!inviter.referrals.some((r) => r.friend === hash)) {
+    inviter.referrals.push({ friend: hash, state: "pending", ts: nowMs, rewarded_at: null });
+    await writeReferral(kv, owner, inviter);
+  }
+  return jsonResponse({
+    ok: true,
+    state: "pending",
+    message: `Code accepted. Send your first chat message and you will both get ${centsToEuros(settings.referralRewardCents).toFixed(2)}€ in-app credit.`,
+    ...referralFields(settings, record, new Date(nowMs)),
+  });
+}
+
+// Called after a successful PAID chat message. If this device has a
+// pending referral and the inviter is under today's cap, pay BOTH.
+// Returns reward cents paid to this device (0 = none / cap reached,
+// stays pending for a later day). Mutates balanceRecord for the friend.
+async function maybePayReferral(kv, deviceId, settings, balanceRecord, nowMs) {
+  if (!kv) return 0;
+  try {
+    const hash = await hashDeviceId(deviceId);
+    const record = await readReferral(kv, hash);
+    if (record.state !== "pending" || !record.redeemed_from) return 0;
+    const raw = await kv.get(`refcode:${record.redeemed_from}`);
+    const owner = raw ? JSON.parse(raw).owner : null;
+    if (!owner || owner === hash) return 0;
+    const inviter = await readReferral(kv, owner);
+    const today = pktDateString(new Date(nowMs));
+    if ((inviter.rewarded_dates?.[today] ?? 0) >= settings.referralDailyCap) {
+      return 0; // cap reached today: stays pending, pays on a later day
+    }
+    const reward = settings.referralRewardCents;
+    // Friend (this device): credit on the already-loaded balance record.
+    balanceRecord.balance_cents += reward;
+    record.state = "rewarded";
+    record.total_earned_cents = (record.total_earned_cents ?? 0) + reward;
+    await writeReferral(kv, hash, record);
+    // Inviter: load/create balance by hash key and credit.
+    const inviterBalKey = `bal:${owner}`;
+    let inviterBal = null;
+    try {
+      const rawBal = await kv.get(inviterBalKey);
+      if (rawBal) inviterBal = JSON.parse(rawBal);
+    } catch {}
+    if (!inviterBal) {
+      inviterBal = { balance_cents: settings.freeGrantCents, free_grant_given: true, created_at: new Date(nowMs).toISOString(), topups: [] };
+    }
+    inviterBal.balance_cents = Math.max(0, Math.round(Number(inviterBal.balance_cents) || 0)) + reward;
+    await writeBalance(kv, inviterBalKey, inviterBal, nowMs);
+    const entry = inviter.referrals.find((r) => r.friend === hash);
+    if (entry) { entry.state = "rewarded"; entry.rewarded_at = nowMs; }
+    inviter.total_earned_cents = (inviter.total_earned_cents ?? 0) + reward;
+    inviter.rewarded_dates = { ...(inviter.rewarded_dates ?? {}), [today]: (inviter.rewarded_dates?.[today] ?? 0) + 1 };
+    await writeReferral(kv, owner, inviter);
+    return reward;
+  } catch {
+    return 0; // referral problems must never break chat
+  }
+}
+
 async function handleChat(request, env, settings, providers, nowMs = Date.now()) {
   let body;
   try {
@@ -886,6 +1111,17 @@ async function handleChat(request, env, settings, providers, nowMs = Date.now())
       history.push(m);
     }
   }
+
+  // Optional per-user customisation (name / custom instructions /
+  // reply language) from Settings. Appended to the system prompt for
+  // this request only; never stored or logged server-side. Capped.
+  const systemContext =
+    typeof body?.system_context === "string"
+      ? body.system_context.trim().slice(0, 2000)
+      : "";
+  const systemPrompt = systemContext
+    ? `${SYSTEM_PROMPT}\nUser preferences (follow unless they conflict with the rules above):\n${systemContext}`
+    : SYSTEM_PROMPT;
 
   const { attachment, error: attachmentError, message: attachmentMessage } =
     validateAttachment(body?.attachment);
@@ -996,7 +1232,7 @@ async function handleChat(request, env, settings, providers, nowMs = Date.now())
         for (const provider of chatProviders) {
           if (!provider.configured) continue;
           const iterator = provider
-            .stream(sendHistory, SYSTEM_PROMPT, attachment)
+            .stream(sendHistory, systemPrompt, attachment)
             [Symbol.asyncIterator]();
           // --- wait for the first token (fallback window) ---
           let first = null;
@@ -1047,6 +1283,11 @@ async function handleChat(request, env, settings, providers, nowMs = Date.now())
           const costCents = Math.min(formulaCents, balanceRecord.balance_cents);
           balanceRecord.balance_cents -= costCents;
           record.used += 1;
+          // Refer & Earn: first successful PAID message pays both sides.
+          const referralRewardCents =
+            costCents > 0
+              ? await maybePayReferral(kv, deviceId, settings, balanceRecord, nowMs)
+              : 0;
           await writeBalance(kv, balKey, balanceRecord, nowMs);
           await writeRecord(kv, key, record);
           const fields = balanceFields(settings, balanceRecord);
@@ -1057,6 +1298,12 @@ async function handleChat(request, env, settings, providers, nowMs = Date.now())
             balance_cents: fields.balance_cents,
             cost: centsToEuros(costCents),
             cost_cents: costCents,
+            ...(referralRewardCents > 0
+              ? {
+                  referral_reward: centsToEuros(referralRewardCents),
+                  referral_reward_cents: referralRewardCents,
+                }
+              : {}),
             currency: CURRENCY,
             quota: quotaSnapshot(settings, record, now, balanceRecord),
           });
@@ -1196,6 +1443,18 @@ export async function handleRequest(request, env = {}, fetchImpl = fetch, nowMs 
       topup_amount_cents: settings.topupCents,
       topup_max_per_hour: settings.topupMaxPerHour,
       topup_min_interval_seconds: settings.topupMinIntervalSeconds,
+      referral_reward: centsToEuros(settings.referralRewardCents),
+      referral_reward_cents: settings.referralRewardCents,
+      referral_daily_cap: settings.referralDailyCap,
+      ads: {
+        enabled: settings.adsEnabled,
+        banner: settings.adsBanner,
+        mrec: settings.adsMrec,
+        interstitial: settings.adsInterstitial,
+        rewarded: settings.adsRewarded,
+        interstitial_every_messages: settings.adsInterstitialEveryMessages,
+        interstitial_min_seconds: settings.adsInterstitialMinSeconds,
+      },
       daily_abuse_cap: settings.dailyAbuseCap,
       daily_limit: settings.dailyAbuseCap,
       max_output_tokens: settings.maxOutputTokens,
@@ -1232,6 +1491,12 @@ export async function handleRequest(request, env = {}, fetchImpl = fetch, nowMs 
   }
   if (request.method === "POST" && (path === "/api/topup" || path === "/api/reward")) {
     return handleTopup(request, env, settings, nowMs);
+  }
+  if (request.method === "GET" && path === "/api/referral") {
+    return handleReferralGet(request, env, settings, nowMs);
+  }
+  if (request.method === "POST" && path === "/api/referral/redeem") {
+    return handleReferralRedeem(request, env, settings, nowMs);
   }
   if (request.method === "POST" && path === "/api/chat") {
     return handleChat(request, env, settings, providers, nowMs);

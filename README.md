@@ -93,8 +93,28 @@ Chat runs on a server-side **€-credit balance** per device:
 | `POST /api/topup` `{device_id}` | `{granted:true, added:0.5, added_cents:50, balance, balance_cents, currency:"EUR-credit", quota}` or `{granted:false, reason:"topup_hourly_limit"\|"topup_too_soon", retry_after_seconds, balance, balance_cents}` (HTTP 200) |
 | `POST /api/reward` `{device_id}` | Backward-compatible alias of `/api/topup` (same shape, includes `quota` snapshot) |
 | `GET /api/quota?device_id=` | `{limit, used, remaining, reset_at, ...balance fields}` — limit is the daily abuse cap (PKT day) |
-| `POST /api/chat` `{device_id, messages:[{role,content}], attachment?}` | SSE `data: {"type":"token","text":…}` … `data: {"type":"done","provider":…,"balance":…,"balance_cents":…,"cost":…,"cost_cents":…,"quota":{…}}`; insufficient credit → HTTP 402 `{error:"insufficient_credit",balance,balance_cents,message}`; abuse cap → HTTP 429 `{error:"quota_exhausted",message,quota}`; all providers busy → SSE `{"type":"error","message":"Thori dair baad…"}` (never a fake reply, no deduction) |
+| `POST /api/chat` `{device_id, messages:[{role,content}], attachment?, system_context?}` | SSE `data: {"type":"token","text":…}` … `data: {"type":"done","provider":…,"balance":…,"balance_cents":…,"cost":…,"cost_cents":…,"quota":{…}}`; insufficient credit → HTTP 402 `{error:"insufficient_credit",balance,balance_cents,message}`; abuse cap → HTTP 429 `{error:"quota_exhausted",message,quota}`; all providers busy → SSE `{"type":"error","message":"Thori dair baad…"}` (never a fake reply, no deduction) |
 | `GET /api/config` | Non-secret tunables for app display (credit amounts/caps, abuse cap) |
+
+Refer & Earn (v1.0.3): `GET /api/referral?device_id=` returns the
+device's code (`AK-XXXXXX`), state and counts; `POST
+/api/referral/redeem {device_id, code}` marks pending (once per
+device, no self-referral, honest error codes). After the friend's
+first successful paid chat message both sides get
+`REFERRAL_REWARD_CENTS` (default 500 = 5.00€ virtual credit),
+inviter capped at `REFERRAL_DAILY_CAP` (default 10) rewarded
+referrals per PKT day — extra pending invites pay on a later day.
+`/api/config` also returns the server ads config (`ads` object,
+env `ADS_*`).
+
+Optional `system_context` (v1.0.3, max 2000 chars): per-user
+customisation from app Settings (name, custom instructions, reply
+language), appended to the system prompt for that request only —
+never stored or logged. Older workers ignore the field, so the app
+degrades gracefully until deploy. Worker `VERSION` is 1.0.3; deploy
+still pending parent/GitHub verification — `/health` on the live
+Worker showed 1.0.0 at last check, which is why balance/attachments
+did not work on the phone yet.
 
 ## Behaviour
 
