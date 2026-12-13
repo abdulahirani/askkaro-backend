@@ -856,3 +856,23 @@ test("referral: inviter daily cap keeps reward pending", async () => {
   assert.equal(cfg.ads.enabled, true);
   assert.equal(cfg.ads.interstitial_every_messages, 8);
 });
+
+test("identity: system prompt credits Gund Katira with projects link", async () => {
+  const env = { QUOTA_KV: fakeKv(), GROQ_API_KEY: "test-key-not-real" };
+  let seenBody = null;
+  const fetchImpl = async (url, opts) => {
+    seenBody = JSON.parse(opts.body);
+    return sseResponse([openAiChunk("AskKaro was made by Gund Katira."), "data: [DONE]"]);
+  };
+  const res = await handleRequest(
+    chatRequest("device-identity-1", "Who made you?"),
+    env,
+    fetchImpl,
+  );
+  await res.text();
+  const sys = seenBody.messages[0].content;
+  assert.ok(sys.includes("made by Gund Katira"));
+  assert.ok(sys.includes("Kharian"));
+  assert.ok(sys.includes("https://tinyurl.com/gundkatira"));
+  assert.ok(sys.includes("powered by AI models"));
+});
